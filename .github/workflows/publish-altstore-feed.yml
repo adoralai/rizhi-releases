@@ -1,0 +1,113 @@
+name: Publish AltStore feed
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths: [.github/workflows/publish-altstore-feed.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: altstore-feed
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate the latest stable IPA and update the feed
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import io
+          import json
+          import os
+          import plistlib
+          import re
+          import subprocess
+          import urllib.request
+          import zipfile
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          branch = "main"
+
+          def fetch(url, limit):
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  data = response.read(limit + 1)
+              if len(data) > limit:
+                  raise ValueError("Response exceeds size limit")
+              return data
+
+          release = json.loads(fetch(f"https://api.github.com/repos/{repo}/releases/latest", 1024 * 1024))
+          tag = release["tag_name"]
+          if release["draft"] or release["prerelease"] or not re.fullmatch(r"v[0-9.]+-[0-9]+", tag):
+              raise ValueError("Expected a stable RiZhi release tag")
+          asset, = (a for a in release["assets"] if a["name"] == "RiZhi.ipa" and a["state"] == "uploaded")
+          url = f"https://github.com/{repo}/releases/download/{tag}/RiZhi.ipa"
+          if asset["browser_download_url"] != url or not 0 < asset["size"] <= 50 * 1024 * 1024:
+              raise ValueError("Unexpected IPA URL or size")
+          ipa = fetch(url, asset["size"])
+          digest = hashlib.sha256(ipa).hexdigest()
+          if len(ipa) != asset["size"] or asset.get("digest") != f"sha256:{digest}":
+              raise ValueError("IPA does not match published asset metadata")
+          with zipfile.ZipFile(io.BytesIO(ipa)) as archive:
+              member = archive.getinfo("Payload/RiZhi.app/Info.plist")
+              if member.file_size > 64 * 1024:
+                  raise ValueError("Unexpected Info.plist size")
+              info = plistlib.loads(archive.read(member))
+          bundle = info["CFBundleIdentifier"]
+          version = info["CFBundleShortVersionString"]
+          build = info["CFBundleVersion"]
+          if bundle != "dev.al.rizhi" or tag != f"v{version}-{build}":
+              raise ValueError("IPA bundle identifier or version does not match release")
+          feed = {
+              "name": "RiZhi",
+              "apps": [{
+                  "name": "RiZhi",
+                  "bundleIdentifier": bundle,
+                  "developerName": "Adora",
+                  "subtitle": "Personal location diary",
+                  "localizedDescription": "A local-first location diary for iPhone and iPad.",
+                  "iconURL": f"https://github.com/{repo}/releases/download/v1.0-102/icon.png",
+                  "category": "lifestyle",
+                  "versions": [{
+                      "version": version,
+                      "buildVersion": build,
+                      "date": release["published_at"],
+                      "downloadURL": url,
+                      "size": len(ipa),
+                      "sha256": digest,
+                      "minOSVersion": info["MinimumOSVersion"],
+                  }],
+              }],
+              "news": [],
+          }
+          data = (json.dumps(feed, indent=2) + "\n").encode()
+          if os.environ.get("RIZHI_FEED_PREVIEW") == "1":
+              print(data.decode(), end="")
+              raise SystemExit()
+
+          endpoint = f"repos/{repo}/contents/altstore.json"
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path]))
+
+          entries = api(f"repos/{repo}/contents?ref={branch}")
+          payload = {"message": f"Publish RiZhi {version} ({build}) to AltStore",
+                     "branch": branch, "content": base64.b64encode(data).decode()}
+          if any(entry["name"] == "altstore.json" for entry in entries):
+              current = api(f"{endpoint}?ref={branch}")
+              if base64.b64decode(current["content"]) == data:
+                  print(f"RiZhi {tag} is already live")
+                  raise SystemExit()
+              payload["sha"] = current["sha"]
+          subprocess.run(["gh", "api", "--method", "PUT", endpoint, "--input", "-",
+                          "--jq", ".commit.html_url"], input=json.dumps(payload), text=True, check=True)
+          PY
